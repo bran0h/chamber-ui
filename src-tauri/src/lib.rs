@@ -22,6 +22,7 @@ pub fn run() {
             commands::export_env,
             commands::check_aws_auth,
             commands::aws_sso_login,
+            commands::cancel_sso_login,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

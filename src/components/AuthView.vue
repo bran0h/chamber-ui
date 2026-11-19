@@ -29,7 +29,7 @@
         <CardContent class="pt-6 space-y-4">
           <div class="space-y-2">
             <Label for="profile">AWS Profile</Label>
-            <Select v-model="store.selectedProfile" @update:model-value="store.loadProfileRegion($event as string)">
+            <Select v-model="store.selectedProfile" :disabled="store.loading" @update:model-value="store.loadProfileRegion($event as string)">
               <SelectTrigger id="profile">
                 <SelectValue placeholder="Select profile" />
               </SelectTrigger>
@@ -43,7 +43,7 @@
 
           <div class="space-y-2">
             <Label for="region">AWS Region</Label>
-            <Select id="region" v-model="store.region">
+            <Select id="region" v-model="store.region" :disabled="store.loading">
               <SelectTrigger>
                 <SelectValue placeholder="Select region" />
               </SelectTrigger>
@@ -55,40 +55,35 @@
             </Select>
           </div>
 
-          <!-- SSO output box -->
-          <div v-if="ssoOutput" class="rounded-md border bg-muted/50 px-3 py-2 text-xs font-mono whitespace-pre-wrap text-muted-foreground leading-relaxed">{{ ssoOutput }}</div>
-
           <!-- Error -->
-          <div v-if="store.error" class="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          <div v-if="store.error" class="max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
             {{ store.error }}
           </div>
 
-          <!-- Actions -->
+          <!-- Action -->
           <div class="space-y-2">
             <Button
               class="w-full"
               :disabled="store.loading || !store.selectedProfile"
-              @click="connectDirect"
+              @click="store.authenticate()"
             >
-              <Loader2 v-if="store.loading && !ssoRunning" class="mr-2 h-4 w-4 animate-spin" />
+              <Loader2 v-if="store.loading" class="mr-2 h-4 w-4 animate-spin" />
               <LogIn v-else class="mr-2 h-4 w-4" />
-              Connect
+              {{ connectLabel }}
             </Button>
 
             <Button
-              variant="outline"
+              v-if="store.authPhase === 'sso'"
+              variant="ghost"
               class="w-full"
-              :disabled="store.loading || !store.selectedProfile"
-              @click="loginSSO"
+              @click="store.cancelSsoLogin()"
             >
-              <Loader2 v-if="ssoRunning" class="mr-2 h-4 w-4 animate-spin" />
-              <Globe v-else class="mr-2 h-4 w-4" />
-              {{ ssoRunning ? "Waiting for browser login…" : "Login with AWS SSO" }}
+              Cancel sign-in
             </Button>
           </div>
 
           <p class="text-center text-xs text-muted-foreground">
-            SSO opens your browser for authentication, then connects automatically.
+            {{ hintText }}
           </p>
         </CardContent>
       </Card>
@@ -98,8 +93,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
-import { LogIn, Loader2, Globe, Settings } from "lucide-vue-next";
+import { computed, onMounted } from "vue";
+import { LogIn, Loader2, Settings } from "lucide-vue-next";
 import { useChamberStore } from "@/stores/chamber";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -139,31 +134,27 @@ const regions = [
 defineEmits<{ "open-settings": [] }>();
 
 const store = useChamberStore();
-const ssoRunning = ref(false);
-const ssoOutput = ref("");
+
+const connectLabel = computed(() => {
+  switch (store.authPhase) {
+    case "checking":
+      return "Checking credentials…";
+    case "sso":
+      return "Waiting for browser sign-in…";
+    case "connecting":
+      return "Loading services…";
+    default:
+      return "Connect";
+  }
+});
+
+const hintText = computed(() =>
+  store.authPhase === "sso"
+    ? "Complete the AWS SSO sign-in in your browser. You'll be connected automatically."
+    : "If your AWS SSO session has expired, your browser opens to sign in, then you're connected automatically.",
+);
 
 onMounted(() => {
   store.loadProfiles();
 });
-
-async function connectDirect() {
-  ssoOutput.value = "";
-  await store.authenticate();
-}
-
-async function loginSSO() {
-  ssoOutput.value = "";
-  ssoRunning.value = true;
-  store.error = "";
-  try {
-    const output = await store.ssoLogin();
-    ssoOutput.value = output || "SSO login successful.";
-    // After SSO succeeds, try to connect
-    await store.authenticate();
-  } catch {
-    // error already set by store
-  } finally {
-    ssoRunning.value = false;
-  }
-}
 </script>

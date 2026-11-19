@@ -6,6 +6,7 @@
     >
       <AuthView v-if="!store.isAuthenticated" @open-settings="settingsOpen = true" />
       <SecretsView v-else @open-settings="settingsOpen = true" />
+      <SessionExpiredDialog v-if="store.isAuthenticated" />
       <SettingsDialog :open="settingsOpen" @update:open="settingsOpen = $event" />
       <UpdateBanner />
     </div>
@@ -19,6 +20,7 @@ import { useTheme } from "@/composables/useTheme";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import AuthView from "@/components/AuthView.vue";
 import SecretsView from "@/components/SecretsView.vue";
+import SessionExpiredDialog from "@/components/SessionExpiredDialog.vue";
 import SettingsDialog from "@/components/SettingsDialog.vue";
 import UpdateBanner from "@/components/UpdateBanner.vue";
 

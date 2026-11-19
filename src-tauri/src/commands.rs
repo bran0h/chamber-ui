@@ -1,5 +1,13 @@
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
 use serde::{Deserialize, Serialize};
+
+/// The currently running `aws sso login` process (if any), tagged with a generation id
+/// so a stale poll loop can tell that its process was cancelled or replaced.
+static SSO_CHILD: Mutex<Option<(u64, Child)>> = Mutex::new(None);
+static SSO_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Secret {
@@ -10,6 +18,8 @@ pub struct Secret {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AwsProfile {
     pub name: String,
+    /// Profile is configured for IAM Identity Center (has `sso_start_url` or `sso_session`).
+    pub sso: bool,
 }
 
 /// Search common install locations for a binary and return its absolute path.
@@ -81,6 +91,39 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Decode a value from `chamber export --format dotenv`.
+///
+/// Chamber wraps every value in double quotes and backslash-escapes `\\`, `"`, `$`,
+/// `` ` `` (and `!`), writing newlines / carriage returns as `\n` / `\r`.
+fn parse_dotenv_value(raw: &str) -> String {
+    let is_quoted = |q: char| raw.len() >= 2 && raw.starts_with(q) && raw.ends_with(q);
+    if is_quoted('"') {
+        unescape_double_quoted(&raw[1..raw.len() - 1])
+    } else if is_quoted('\'') {
+        raw[1..raw.len() - 1].to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn unescape_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 #[tauri::command]
 pub fn get_profile_region(profile: String) -> Option<String> {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -112,6 +155,19 @@ pub fn get_profile_region(profile: String) -> Option<String> {
     None
 }
 
+/// Parse an INI section header into a profile name, skipping non-profile sections
+/// such as `[sso-session foo]` and `[services foo]`.
+fn profile_name_from_header(line: &str) -> Option<String> {
+    if !(line.starts_with('[') && line.ends_with(']')) {
+        return None;
+    }
+    let inner = line[1..line.len() - 1].trim();
+    if inner.starts_with("sso-session ") || inner.starts_with("services ") {
+        return None;
+    }
+    Some(inner.strip_prefix("profile ").unwrap_or(inner).trim().to_string())
+}
+
 #[tauri::command]
 pub fn list_aws_profiles() -> Result<Vec<AwsProfile>, String> {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -119,15 +175,25 @@ pub fn list_aws_profiles() -> Result<Vec<AwsProfile>, String> {
     let credentials_path = format!("{}/.aws/credentials", home);
 
     let mut profiles = std::collections::HashSet::new();
+    let mut sso_profiles = std::collections::HashSet::new();
 
     for path in [&config_path, &credentials_path] {
         if let Ok(content) = std::fs::read_to_string(path) {
+            let mut current: Option<String> = None;
             for line in content.lines() {
                 let line = line.trim();
-                if line.starts_with('[') && line.ends_with(']') {
-                    let name = line[1..line.len() - 1].to_string();
-                    let name = name.strip_prefix("profile ").unwrap_or(&name).to_string();
-                    profiles.insert(name);
+                if line.starts_with('[') {
+                    current = profile_name_from_header(line);
+                    if let Some(name) = &current {
+                        profiles.insert(name.clone());
+                    }
+                    continue;
+                }
+                if let Some(name) = &current {
+                    let key = line.split('=').next().unwrap_or("").trim();
+                    if key == "sso_start_url" || key == "sso_session" {
+                        sso_profiles.insert(name.clone());
+                    }
                 }
             }
         }
@@ -135,7 +201,7 @@ pub fn list_aws_profiles() -> Result<Vec<AwsProfile>, String> {
 
     let mut result: Vec<AwsProfile> = profiles
         .into_iter()
-        .map(|name| AwsProfile { name })
+        .map(|name| AwsProfile { sso: sso_profiles.contains(&name), name })
         .collect();
     result.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(result)
@@ -170,13 +236,7 @@ pub async fn read_secrets(service: String, profile: String, region: String) -> R
             if let Some(pos) = line.find('=') {
                 let key = line[..pos].to_string();
                 let raw_value = &line[pos + 1..];
-                let value = if (raw_value.starts_with('"') && raw_value.ends_with('"'))
-                    || (raw_value.starts_with('\'') && raw_value.ends_with('\''))
-                {
-                    raw_value[1..raw_value.len() - 1].to_string()
-                } else {
-                    raw_value.to_string()
-                };
+                let value = parse_dotenv_value(raw_value);
                 secrets.push(Secret { key, value });
             }
         }
@@ -239,22 +299,91 @@ pub async fn check_aws_auth(profile: String, region: String) -> Result<String, S
 
 #[tauri::command]
 pub async fn aws_sso_login(profile: String, region: String) -> Result<String, String> {
-    let bin = find_binary("aws");
-    let mut cmd = Command::new(&bin);
-    cmd.args(["sso", "login", "--profile", &profile]);
-    aws_env(&mut cmd, &profile, &region);
+    tokio::task::spawn_blocking(move || {
+        let bin = find_binary("aws");
+        let mut cmd = Command::new(&bin);
+        cmd.args(["sso", "login", "--profile", &profile])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        aws_env(&mut cmd, &profile, &region);
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to run aws sso login: {}", e))?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to run aws sso login: {}", e))?;
 
-    let stdout = strip_ansi(&String::from_utf8_lossy(&output.stdout));
-    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
-    let combined = format!("{}{}", stdout, stderr).trim().to_string();
+        let generation = SSO_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut slot = SSO_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, mut previous)) = slot.take() {
+                let _ = previous.kill();
+                let _ = previous.wait();
+            }
+            *slot = Some((generation, child));
+        }
 
-    if output.status.success() {
-        Ok(combined)
-    } else {
-        Err(if combined.is_empty() { "SSO login failed".to_string() } else { combined })
+        // Poll instead of blocking on wait() so cancel_sso_login can kill the process.
+        loop {
+            {
+                let mut slot = SSO_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+                let finished = match slot.as_mut() {
+                    Some((id, child)) if *id == generation => child
+                        .try_wait()
+                        .map_err(|e| format!("Failed to wait for aws sso login: {}", e))?
+                        .is_some(),
+                    _ => return Err("SSO login cancelled".to_string()),
+                };
+                if finished {
+                    let (_, child) = slot.take().expect("checked above");
+                    drop(slot);
+                    let output = child
+                        .wait_with_output()
+                        .map_err(|e| format!("Failed to read aws sso login output: {}", e))?;
+                    let stdout = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+                    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+                    let combined = format!("{}{}", stdout, stderr).trim().to_string();
+                    return if output.status.success() {
+                        Ok(combined)
+                    } else {
+                        Err(if combined.is_empty() { "SSO login failed".to_string() } else { combined })
+                    };
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn cancel_sso_login() {
+    let mut slot = SSO_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, mut child)) = slot.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_dotenv_value;
+
+    #[test]
+    fn unescapes_chamber_dotenv_values() {
+        assert_eq!(parse_dotenv_value(r#""pa\$word""#), "pa$word");
+        assert_eq!(parse_dotenv_value(r#""a\\b""#), "a\\b");
+        assert_eq!(parse_dotenv_value(r#""say \"hi\"""#), "say \"hi\"");
+        assert_eq!(parse_dotenv_value(r#""\`cmd\`""#), "`cmd`");
+        assert_eq!(parse_dotenv_value(r#""line1\nline2\r""#), "line1\nline2\r");
+        assert_eq!(parse_dotenv_value(r#""wow\!""#), "wow!");
+        assert_eq!(parse_dotenv_value(r#""""#), "");
+    }
+
+    #[test]
+    fn leaves_unquoted_and_single_quoted_values_alone() {
+        assert_eq!(parse_dotenv_value("plain"), "plain");
+        assert_eq!(parse_dotenv_value(r#"'pa\$word'"#), r#"pa\$word"#);
+        assert_eq!(parse_dotenv_value(r#"""#), r#"""#);
     }
 }

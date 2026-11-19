@@ -9,7 +9,6 @@ import {
   mockListServicesPayload,
   mockLoadProfilesPayload,
   mockReadSecrets,
-  mockSsoLoginMessage,
   mockWriteSecret,
   resetMockSecretsCache,
 } from "@/mocks/chamberMock";
@@ -23,6 +22,41 @@ export interface Secret {
 
 export interface AwsProfile {
   name: string;
+  /** Profile is configured for AWS SSO (IAM Identity Center). */
+  sso?: boolean;
+}
+
+/** Phase of the connect / re-authenticate flow, used for button labels. */
+export type AuthPhase = "idle" | "checking" | "sso" | "connecting";
+
+export const SESSION_EXPIRED_MESSAGE =
+  "Your AWS session has expired. Please sign in again.";
+
+const AUTH_ERROR_PATTERNS = [
+  "expiredtoken",
+  "token has expired",
+  "token is expired",
+  "has expired or is invalid",
+  "sso session associated with this profile has expired",
+  "error loading sso token",
+  "unauthorizedssotoken",
+  "refresh cached sso token failed",
+  "failed to refresh cached credentials",
+  "invalidclienttokenid",
+  "security token included in the request is invalid",
+  "security token included in the request is expired",
+  "invalid_grant",
+  "invalidgrant",
+  "unable to locate credentials",
+  "nocredentialproviders",
+  "no valid credential sources",
+  "failed to retrieve credentials",
+];
+
+/** True when an AWS CLI / chamber error means credentials are missing or expired. */
+export function isAuthError(e: unknown): boolean {
+  const msg = String(e).toLowerCase();
+  return AUTH_ERROR_PATTERNS.some((p) => msg.includes(p));
 }
 
 export interface Tab {
@@ -37,6 +71,11 @@ export const useChamberStore = defineStore("chamber", () => {
   const selectedProfile = ref("");
   const region = ref("us-east-1");
   const isAuthenticated = ref(false);
+  /** Set when a call fails because the token expired while the user was in the app. */
+  const sessionExpired = ref(false);
+  const authPhase = ref<AuthPhase>("idle");
+  const reauthenticating = ref(false);
+  const reauthError = ref("");
   const authAccount = ref("");
   const services = ref<string[]>([]);
   const loading = ref(false);
@@ -100,6 +139,46 @@ export const useChamberStore = defineStore("chamber", () => {
     return activeTab.value?.service ?? "";
   });
 
+  const selectedProfileUsesSso = computed(
+    () => profiles.value.find((p) => p.name === selectedProfile.value)?.sso ?? false,
+  );
+
+  /**
+   * invoke() for AWS-backed commands: if the failure is an auth error while the user
+   * is inside the app, flag the session as expired (shows the re-auth modal).
+   */
+  async function awsInvoke<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
+    try {
+      return await invoke<T>(cmd, args);
+    } catch (e) {
+      if (isAuthenticated.value && isAuthError(e)) {
+        sessionExpired.value = true;
+        throw SESSION_EXPIRED_MESSAGE;
+      }
+      throw e;
+    }
+  }
+
+  function checkAuth(): Promise<string> {
+    return invoke<string>("check_aws_auth", {
+      profile: selectedProfile.value,
+      region: region.value,
+    }).then((a) => a.trim());
+  }
+
+  function runSsoLogin(): Promise<string> {
+    return invoke<string>("aws_sso_login", {
+      profile: selectedProfile.value,
+      region: region.value,
+    });
+  }
+
+  /** Abort a pending `aws sso login` (the browser flow can otherwise wait for minutes). */
+  async function cancelSsoLogin() {
+    if (isChamberMock()) return;
+    await invoke("cancel_sso_login").catch(() => {});
+  }
+
   async function loadProfileRegion(profile: string) {
     if (isChamberMock()) {
       const p = mockLoadProfilesPayload();
@@ -133,31 +212,11 @@ export const useChamberStore = defineStore("chamber", () => {
     }
   }
 
-  async function ssoLogin(): Promise<string> {
-    if (isChamberMock()) {
-      loading.value = true;
-      error.value = "";
-      try {
-        return mockSsoLoginMessage();
-      } finally {
-        loading.value = false;
-      }
-    }
-    loading.value = true;
-    error.value = "";
-    try {
-      return await invoke<string>("aws_sso_login", {
-        profile: selectedProfile.value,
-        region: region.value,
-      });
-    } catch (e) {
-      error.value = String(e);
-      throw e;
-    } finally {
-      loading.value = false;
-    }
-  }
-
+  /**
+   * Single "Connect" flow: verify the current credentials; if they are missing or
+   * expired and the profile uses SSO, run `aws sso login` (opens the browser) and
+   * then continue into the app.
+   */
   async function authenticate() {
     if (isChamberMock()) {
       loading.value = true;
@@ -166,6 +225,7 @@ export const useChamberStore = defineStore("chamber", () => {
         const m = mockAuthenticatePayload();
         authAccount.value = m.authAccount;
         isAuthenticated.value = true;
+        sessionExpired.value = false;
         services.value = m.services;
         serviceAliases.value = m.serviceAliases;
         persistServiceAliases();
@@ -184,19 +244,80 @@ export const useChamberStore = defineStore("chamber", () => {
     }
     loading.value = true;
     error.value = "";
+    authPhase.value = "checking";
     try {
-      const account = await invoke<string>("check_aws_auth", {
-        profile: selectedProfile.value,
-        region: region.value,
-      });
+      let account: string;
+      try {
+        account = await checkAuth();
+      } catch (e) {
+        if (!isAuthError(e)) throw e;
+        if (!selectedProfileUsesSso.value) {
+          throw `Credentials for profile "${selectedProfile.value}" are missing or expired, and it is not an SSO profile. Refresh them and try again.\n\n${String(e)}`;
+        }
+        authPhase.value = "sso";
+        await runSsoLogin();
+        authPhase.value = "checking";
+        account = await checkAuth();
+      }
       authAccount.value = account;
+      sessionExpired.value = false;
       isAuthenticated.value = true;
+      authPhase.value = "connecting";
       await loadServices();
     } catch (e) {
       error.value = String(e);
       isAuthenticated.value = false;
     } finally {
       loading.value = false;
+      authPhase.value = "idle";
+    }
+  }
+
+  /**
+   * Re-authenticate from the "session expired" modal without leaving the app:
+   * SSO login (if applicable), re-check, then reload services and open tabs.
+   */
+  async function reauthenticate() {
+    if (isChamberMock()) {
+      sessionExpired.value = false;
+      return;
+    }
+    reauthenticating.value = true;
+    reauthError.value = "";
+    try {
+      if (selectedProfileUsesSso.value) {
+        authPhase.value = "sso";
+        await runSsoLogin();
+      }
+      authPhase.value = "checking";
+      authAccount.value = await checkAuth();
+      sessionExpired.value = false;
+      authPhase.value = "connecting";
+      await loadServices();
+      await Promise.all(tabs.value.map((t) => loadSecretsForTab(t.id)));
+    } catch (e) {
+      reauthError.value = isAuthError(e)
+        ? `Credentials are still invalid.\n\n${String(e)}`
+        : String(e);
+    } finally {
+      reauthenticating.value = false;
+      authPhase.value = "idle";
+    }
+  }
+
+  /**
+   * Lightweight background check (focus / interval). Only flips `sessionExpired` on a
+   * definite auth error, so transient network failures don't nag the user.
+   */
+  async function verifySession() {
+    if (isChamberMock()) return;
+    if (!isAuthenticated.value || sessionExpired.value || reauthenticating.value || loading.value) {
+      return;
+    }
+    try {
+      await checkAuth();
+    } catch (e) {
+      if (isAuthenticated.value && isAuthError(e)) sessionExpired.value = true;
     }
   }
 
@@ -214,7 +335,7 @@ export const useChamberStore = defineStore("chamber", () => {
     loading.value = true;
     error.value = "";
     try {
-      services.value = await invoke<string[]>("list_services", {
+      services.value = await awsInvoke<string[]>("list_services", {
         profile: selectedProfile.value,
         region: region.value,
       });
@@ -331,7 +452,7 @@ export const useChamberStore = defineStore("chamber", () => {
       if (isChamberMock()) {
         tab.secrets = mockReadSecrets(tab.service);
       } else {
-        tab.secrets = await invoke<Secret[]>("read_secrets", {
+        tab.secrets = await awsInvoke<Secret[]>("read_secrets", {
           service: tab.service,
           profile: selectedProfile.value,
           region: region.value,
@@ -357,7 +478,7 @@ export const useChamberStore = defineStore("chamber", () => {
       );
       return;
     }
-    await invoke("write_secret", {
+    await awsInvoke("write_secret", {
       service: tab.service,
       key,
       value,
@@ -370,6 +491,57 @@ export const useChamberStore = defineStore("chamber", () => {
     );
   }
 
+  /**
+   * Write several secrets in one go (sequentially), then poll once until all of them
+   * are visible. Stops early if the session expires. Never throws.
+   */
+  async function writeSecrets(
+    tabId: string,
+    entries: Secret[],
+    onProgress?: (done: number) => void,
+  ): Promise<{ written: string[]; failed: { key: string; error: string }[]; warning?: string }> {
+    const written: Secret[] = [];
+    const failed: { key: string; error: string }[] = [];
+    const tab = tabs.value.find((t) => t.id === tabId);
+    if (!tab) return { written: [], failed: entries.map((e) => ({ key: e.key, error: "Tab not found" })) };
+    error.value = "";
+
+    for (const [i, entry] of entries.entries()) {
+      try {
+        if (isChamberMock()) {
+          mockWriteSecret(tab.service, entry.key, entry.value);
+        } else {
+          await awsInvoke("write_secret", {
+            service: tab.service,
+            key: entry.key,
+            value: entry.value,
+            profile: selectedProfile.value,
+            region: region.value,
+          });
+        }
+        written.push(entry);
+      } catch (e) {
+        failed.push({ key: entry.key, error: String(e) });
+        if (sessionExpired.value) break;
+      }
+      onProgress?.(i + 1);
+    }
+
+    let warning: string | undefined;
+    if (written.length) {
+      // chamber export upper-cases keys, so compare case-insensitively.
+      const norm = (k: string) => k.toUpperCase();
+      try {
+        await pollUntilCondition(tabId, (fresh) =>
+          written.every((w) => fresh.find((s) => norm(s.key) === norm(w.key))?.value === w.value),
+        );
+      } catch (e) {
+        warning = e instanceof Error ? e.message : String(e);
+      }
+    }
+    return { written: written.map((w) => w.key), failed, warning };
+  }
+
   async function deleteSecret(tabId: string, key: string) {
     const tab = tabs.value.find((t) => t.id === tabId);
     if (!tab) return;
@@ -379,7 +551,7 @@ export const useChamberStore = defineStore("chamber", () => {
       await pollUntilCondition(tabId, (fresh) => !fresh.some((s) => s.key === key));
       return;
     }
-    await invoke("delete_secret", {
+    await awsInvoke("delete_secret", {
       service: tab.service,
       key,
       profile: selectedProfile.value,
@@ -416,7 +588,7 @@ export const useChamberStore = defineStore("chamber", () => {
         if (!current || current.service !== service) return;
         const fresh = isChamberMock()
           ? mockReadSecrets(service)
-          : await invoke<Secret[]>("read_secrets", {
+          : await awsInvoke<Secret[]>("read_secrets", {
               service,
               profile: selectedProfile.value,
               region: region.value,
@@ -442,7 +614,7 @@ export const useChamberStore = defineStore("chamber", () => {
     const tab = tabs.value.find((t) => t.id === tabId);
     if (!tab) throw new Error("Tab not found");
     if (isChamberMock()) return mockExportEnv(tab.service);
-    return invoke<string>("export_env", {
+    return awsInvoke<string>("export_env", {
       service: tab.service,
       profile: selectedProfile.value,
       region: region.value,
@@ -451,7 +623,10 @@ export const useChamberStore = defineStore("chamber", () => {
 
   function logout() {
     if (isChamberMock()) resetMockSecretsCache();
+    if (reauthenticating.value) void cancelSsoLogin();
     isAuthenticated.value = false;
+    sessionExpired.value = false;
+    reauthError.value = "";
     authAccount.value = "";
     services.value = [];
     error.value = "";
@@ -467,6 +642,11 @@ export const useChamberStore = defineStore("chamber", () => {
     selectedProfile,
     region,
     isAuthenticated,
+    sessionExpired,
+    authPhase,
+    reauthenticating,
+    reauthError,
+    selectedProfileUsesSso,
     authAccount,
     services,
     loading,
@@ -481,8 +661,10 @@ export const useChamberStore = defineStore("chamber", () => {
     selectedService,
     loadProfiles,
     loadProfileRegion,
-    ssoLogin,
     authenticate,
+    reauthenticate,
+    verifySession,
+    cancelSsoLogin,
     loadServices,
     openTab,
     openServiceInFirstPanel,
@@ -493,6 +675,7 @@ export const useChamberStore = defineStore("chamber", () => {
     setFocusedSide,
     loadSecretsForTab,
     writeSecret,
+    writeSecrets,
     deleteSecret,
     exportEnv,
     logout,

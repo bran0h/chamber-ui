@@ -42,7 +42,7 @@
       :initial-key="editSecret?.key"
       :initial-value="editSecret?.value"
       @update:open="dialogOpen = $event"
-      @saved="$emit('toast', 'Secret saved')"
+      @saved="$emit('toast', $event ?? 'Secret saved')"
       @error="$emit('toast', $event, 'error')"
     />
 
