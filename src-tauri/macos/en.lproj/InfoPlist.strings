@@ -1,0 +1,3 @@
+/* The name people see in the Dock, Finder, Spotlight and the menu bar. */
+CFBundleName = "Chamber UI";
+CFBundleDisplayName = "Chamber UI";

@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Merged into the generated Info.plist. This is the name in the macOS menu bar.
+  Merged into the generated Info.plist. The visible name, "Chamber UI", comes from
+  macos/en.lproj/InfoPlist.strings. macOS uses it only while CFBundleDisplayName
+  here equals the file name, chamber-ui.app, so do not change one without the other.
   productName stays "chamber-ui": it names the artifacts that the release workflow
   uploads, and the install folder that the Windows updater looks for.
 -->
@@ -10,6 +12,10 @@
   <key>CFBundleName</key>
   <string>Chamber UI</string>
   <key>CFBundleDisplayName</key>
-  <string>Chamber UI</string>
+  <string>chamber-ui</string>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>LSHasLocalizedDisplayName</key>
+  <true/>
 </dict>
 </plist>
