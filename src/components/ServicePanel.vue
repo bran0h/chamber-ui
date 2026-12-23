@@ -1,8 +1,26 @@
 <template>
   <div class="flex flex-col flex-1 overflow-hidden" @mousedown="$emit('focus')">
+    <!-- Services are still loading: there is nothing to select yet -->
+    <template v-if="!tab && store.loading && !store.services.length">
+      <span role="status" class="sr-only">Loading services</span>
+      <div class="flex min-h-0 flex-1 flex-col overflow-hidden" aria-hidden="true" inert>
+        <div class="flex shrink-0 items-center justify-between gap-3 border-b bg-card px-4 py-3">
+          <div class="space-y-2">
+            <div class="h-5 w-40 animate-pulse rounded bg-muted" />
+            <div class="h-3 w-16 animate-pulse rounded bg-muted" />
+          </div>
+          <div class="flex gap-2">
+            <div v-for="i in 3" :key="i" class="h-8 w-8 animate-pulse rounded-md bg-muted" />
+            <div class="h-8 w-20 animate-pulse rounded-md bg-muted" />
+          </div>
+        </div>
+        <SecretsTable :secrets="[]" loading :reveal-all="false" />
+      </div>
+    </template>
+
     <!-- Empty state -->
     <div
-      v-if="!tab"
+      v-else-if="!tab"
       class="flex flex-1 items-center justify-center text-muted-foreground"
     >
       <div class="text-center space-y-2">

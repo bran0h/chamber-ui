@@ -34,7 +34,9 @@
               </button>
             </div>
 
-            <span v-if="!store.tabs.length" class="select-none px-2 text-xs text-muted-foreground">
+            <div v-if="!store.tabs.length && store.loading && !store.services.length" class="mx-2 h-4 w-32 animate-pulse rounded bg-muted"
+              aria-hidden="true" />
+            <span v-else-if="!store.tabs.length" class="select-none px-2 text-xs text-muted-foreground">
               Select a service to open a tab
             </span>
           </div>
